@@ -33,8 +33,8 @@ test('expired session relogs once and retries the read', async () => {
 test('logout during login cannot restore the previous session', async () => {
   let release;
   const client=new MobileApi(options(() => new Promise(r => { release=r; })));
-  const login=client.login(); client.reset(); release(response(null));
-  await assert.rejects(login, /cancelled/); assert.equal(client.authenticated,false);
+  const login=client.login(); const check=assert.rejects(login, /cancelled/); client.reset(); await new Promise(r=>setTimeout(r)); release?.(response(null));
+  await check; assert.equal(client.authenticated,false);
 });
 
 test('errors are not cached as successful empty results', async () => {
@@ -78,12 +78,12 @@ test('UMKD IDs retain HTML-folder compatibility; exams distinguish empty and mal
 
 test('grades retain authoritative HTML journal totals and task hints', async () => {
   const u=new Univer();
-  u.html=async()=>'<html><body><table class="inner"><tr><th>Name</th><th>C</th><th>RK1</th><th>RK2</th><th>E</th><th>T</th><th>G</th><th>L</th></tr><tr><td>Math</td><td>5</td><td>0</td><td>0</td><td></td><td></td><td></td><td></td></tr></table></body></html>';
+  u.html=async()=>'<html><body>(2026-2027) Общий GPA = 2,02<table class="inner"><tr><th>Name</th><th>C</th><th>RK1</th><th>RK2</th><th>E</th><th>T</th><th>G</th><th>L</th></tr><tr><td>Math</td><td>5</td><td>0</td><td>0</td><td></td><td></td><td></td><td></td></tr></table></body></html>';
   const parts=[{group:'123',kind:'Lab',blocks:[{rk:2,entries:[{date:'05.11',value:'9',hint:'Lab 10'}]}]}];
   u.journal=async()=>({subjects:[{name:'Math',rk:{1:'50',2:'9'},parts}],warnings:[]});
-  u.profile=async()=>({gpa:'2,02',yearStart:2026});
+  u.profile=async()=>{ throw new Error('grades must not request the profile: GPA is on the same attestation page'); };
   const result=await u.grades();
-  assert.equal(result.subjects[0].rk2,'9');assert.equal(result.gpa,'2,02');
+  assert.equal(result.subjects[0].rk2,'9');assert.equal(result.gpa,'2,02');assert.equal(result.yearStart,2026);
   assert.equal(result.subjects[0].parts[0].group,'123');
   assert.equal(result.subjects[0].parts[0].blocks[0].entries[0].hint,'Lab 10');
 });
@@ -148,4 +148,65 @@ test('after a successful read, ordinary errors are not mistaken for an expired s
   await client.get('student/umkd2/');
   await assert.rejects(client.get('student/examSchedule/'), /http_500/);
   assert.equal(logins, 0);
+});
+
+test('site requests go one at a time; background ones let the user\'s requests go first', async () => {
+  let active = 0, peak = 0; const order = [];
+  const u = new Univer({ transport: async (url) => {
+    active++; peak = Math.max(peak, active); order.push(new URL(url).pathname);
+    await new Promise((r) => setTimeout(r, 5)); active--;
+    return { status: 200, ok: true, headers: { get: () => null }, text: async () => '<a href="/user/logout">x</a>' };
+  } });
+  u.loggedIn = true;
+  const bg = [1, 2, 3].map((i) => u._fetch(`/bg${i}/`, { bg: true }));
+  const fg = [u.html('/student/a/'), u.html('/student/b/')];
+  await Promise.all([...bg, ...fg]);
+  assert.equal(peak, 1);
+  assert.deepEqual(order, ['/bg1/', '/student/a/', '/student/b/', '/bg2/', '/bg3/']);
+});
+
+test('a full app launch sends each API request once (no repeats, one login)', async () => {
+  const calls = [];
+  const page = '<a href="/user/logout">x</a><table class="inner"></table>';
+  const day = [{ subject: 'S', eductype: 'L', teacher: 'T', timeBegin: '08:00', timeEnd: '08:50', audience: '1', audienceFaculty: 'F', from: '01.09', to: '12.12', denominator: 0, type: 1 }];
+  const answers = {
+    'user/login/': null, 'student/schedule/': [day], 'student/profile/': [[{ student: 'x' }, { speciality: 'a' }, { faculty: 'b' }, { course_num: '3' }]],
+    'student/umkd2/': [{ id: '1', sname: 'S', type: 'L' }], 'student/semesterInfo/': { currentYear: '2026', currentSemester: '1' }, 'student/examSchedule/': [],
+  };
+  const u = new Univer({ transport: async (url, o) => {
+    const p = new URL(url);
+    if (p.host === 'univerapi.kaznu.kz') {
+      const path = p.pathname.slice(1); calls.push(path + (new URLSearchParams(o.body).get('day') || ''));
+      const data = answers[path]; return { status: 200, ok: true, headers: { get: () => null }, text: async () => JSON.stringify({ code: 0, data: Array.isArray(data) && path === 'student/schedule/' ? data[0] : data }) };
+    }
+    return { status: 200, ok: true, headers: { get: () => null }, text: async () => page };
+  } });
+  u.creds = { login: 'l', password: 'p' }; u.loggedIn = true;
+  // главная + предзагрузка, и второй раз — как повторное открытие экранов
+  const launch = () => Promise.all([u.profile(), u.schedule(), u.grades(), u.umkdSubjects(), u.exams()]);
+  await launch(); await launch();
+  const counts = calls.reduce((m, c) => ((m[c] = (m[c] || 0) + 1), m), {});
+  assert.deepEqual(Object.entries(counts).filter(([, n]) => n > 1), []);
+  assert.equal(counts['user/login/'], 1);
+  assert.equal(calls.length, 1 + 6 + 4); // вход, 6 дней, профиль, УМКД, семестр, экзамены
+});
+
+test('API requests of one session go one at a time', async () => {
+  let active = 0, peak = 0;
+  const client = new MobileApi(options(async (url) => { active++; peak = Math.max(peak, active); await new Promise((r) => setTimeout(r, 3)); active--; return response(url.endsWith('user/login/') ? null : [1]); }));
+  await Promise.all([1, 2, 3, 4, 5, 6].map((d) => client.get('student/schedule/', { day: String(d) })));
+  assert.equal(peak, 1);
+});
+
+test('an expired saved API session is detected by one request; the rest wait and do not repeat', async () => {
+  const calls = []; let loggedIn = false;
+  const client = new MobileApi(options(async (url) => {
+    const p = new URL(url).pathname; calls.push(p);
+    if (p === '/user/login/') { loggedIn = true; return response(null); }
+    return loggedIn ? response([1]) : { ok: true, text: async () => JSON.stringify({ code: 3 }) };
+  }));
+  client.resume();
+  await Promise.all([1, 2, 3, 4, 5, 6].map((d) => client.get('student/schedule/', { day: String(d) })));
+  assert.equal(calls.filter((c) => c === '/student/schedule/').length, 7); // 1 отказ + 6 после входа
+  assert.equal(calls.filter((c) => c === '/user/login/').length, 1);
 });

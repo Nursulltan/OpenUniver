@@ -28,7 +28,7 @@ const b64 = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 8192
 const utf8 = new TextDecoder();
 
 // transport для Univer/MobileApi: как CapacitorHttp — сам ходит по перенаправлениям и хранит куки
-async function transport(url, { method = 'GET', headers = {}, body, timeout } = {}) {
+async function transport(url, { method = 'GET', headers = {}, body, timeout, noRedirect } = {}) {
   let u = new URL(url), m = method, data = body;
   for (let hop = 0; hop < 8; hop++) {
     const h = { ...headers, cookie: cookieHeader(u.hostname) || undefined };
@@ -37,7 +37,7 @@ async function transport(url, { method = 'GET', headers = {}, body, timeout } = 
     const r = await rawRequest(u.href, { method: m, headers: h, body: data, timeout: timeout ?? 60000 });
     storeCookies(u.hostname, r.cookies);
     const loc = r.headers.get('location');
-    if (r.status >= 300 && r.status < 400 && loc) {
+    if (!noRedirect && r.status >= 300 && r.status < 400 && loc) {
       u = new URL(loc, u);
       if (![307, 308].includes(r.status)) { m = 'GET'; data = undefined; }
       continue;
@@ -197,7 +197,7 @@ async function notifyUser(title, body) {
 }
 async function checkMarks() {
   if (!univer.loggedIn) return;
-  const jr = await univer.journal(90000);
+  const jr = await univer.journal(90000, true);
   const now = {};
   jr.subjects.forEach((s, si) => s.parts.forEach((p, pi) => p.blocks.forEach((b) => b.entries.forEach((e) => {
     if (!e.value) return;

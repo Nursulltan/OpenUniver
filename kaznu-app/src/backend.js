@@ -13,14 +13,14 @@ const KeepAlive = registerPlugin('KeepAlive');
 const Tactile = registerPlugin('Tactile');
 const Biometric = registerPlugin('Biometric');
 
-async function transport(url, { method = 'GET', headers = {}, body, binary, timeout } = {}) {
+async function transport(url, { method = 'GET', headers = {}, body, binary, timeout, noRedirect } = {}) {
   const h = { ...headers };
   let data;
   if (body) {
     h['content-type'] = 'application/x-www-form-urlencoded';
     data = body; // готовая строка формы: нативный слой отправит её как есть (сохраняет повторы имён у галочек)
   }
-  const r = await CapacitorHttp.request({ url, method, headers: h, data, responseType: binary ? 'blob' : 'text', connectTimeout: timeout ?? 20000, readTimeout: timeout ?? 60000 });
+  const r = await CapacitorHttp.request({ url, method, headers: h, data, responseType: binary ? 'blob' : 'text', disableRedirects: !!noRedirect, connectTimeout: timeout ?? 20000, readTimeout: timeout ?? 60000 });
   const rh = Object.fromEntries(Object.entries(r.headers || {}).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v)]));
   return {
     status: r.status, ok: r.status >= 200 && r.status < 300, url: r.url,
@@ -190,7 +190,7 @@ function external(href) { window.location.href = href; }
 const SEEN_KEY = 'seenMarks2', SEEN_FOR = 'seenFor';
 async function checkMarks() {
   if (!univer.loggedIn) return;
-  const jr = await univer.journal(90000); // журнал, скачанный экраном оценок за последние 1,5 минуты, не качаем заново
+  const jr = await univer.journal(90000, true); // журнал, скачанный экраном оценок за последние 1,5 минуты, не качаем заново
   const now = {};
   jr.subjects.forEach((s, si) => s.parts.forEach((p, pi) => p.blocks.forEach((b) => b.entries.forEach((e) => {
     if (!e.value) return;

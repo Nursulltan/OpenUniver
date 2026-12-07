@@ -654,17 +654,21 @@ const stored = (key) => { try { return JSON.parse(localStorage.getItem('pc:' + k
 // разделы, которые показываем сразу из памяти телефона и тут же обновляем с сайта в фоне. Оценки — тоже:
 // раньше экран ждал сайт (3 страницы, 1,5–3 с, иногда до 8 с); теперь последние известные оценки видны сразу,
 // а пока идёт проверка, в заголовке крутится значок. Пришло новое — экран тихо перерисуется.
-const SWR = (key) => /^(grades|umkd|exams|teachers|distance|eservices|debts|card|accounts|session|f\w+|ds\d+)$/.test(key);
+const SWR = (key) => /^(schedule|week|profile|grades|umkd|exams|teachers|distance|eservices|debts|card|accounts|session|f\w+|ds\d+)$/.test(key);
 let netOnly = false; // обновление свайпом: только с сайта, без сохранённого
 const drawKeys = new Set(); // какие данные использует текущий экран
 const revalidating = new Set();
-const keep = (key, v) => { if (PERSIST.includes(key) || SWR(key)) lsSet('pc:' + key, JSON.stringify(v)); };
+// Что меняется редко, не перепроверяем при каждом открытии: сайт обрабатывает запросы по одному, и лишний
+// запрос задерживает нужные. Обновление свайпом проверяет всё сразу.
+const FRESH_MS = { week: 6 * 36e5, session: 6 * 36e5, card: 24 * 36e5, accounts: 24 * 36e5 };
+const keep = (key, v) => { if (PERSIST.includes(key) || SWR(key)) { lsSet('pc:' + key, JSON.stringify(v)); if (FRESH_MS[key]) lsSet('pc:t:' + key, String(Date.now())); } };
+const fresh = (key) => Date.now() - Number(localStorage.getItem('pc:t:' + key) || 0) < (FRESH_MS[key] || 0);
 async function load(key, path, force) {
   drawKeys.add(key);
   if (cache[key] && !force) return cache[key];
   if (!force && !netOnly && SWR(key) && stored(key)) {
     cache[key] = stored(key);
-    revalidate(key, path);
+    if (!fresh(key)) revalidate(key, path);
     return cache[key];
   }
   // один и тот же раздел, запрошенный дважды подряд (предзагрузка + нажатие), качается один раз
@@ -674,11 +678,20 @@ async function load(key, path, force) {
   return p;
 }
 const inflight = {};
+// заранее скачать раздел в фоне; если пользователь откроет его, пока качается, — второго запроса не будет
+function prefetch(key, path) {
+  if (cache[key] || inflight[key] || (stored(key) && (!SWR(key) || fresh(key)))) return;
+  const p = inflight[key] = api(path).then((v) => { cache[key] = v; keep(key, v); return v; }).catch(() => {})
+    .finally(() => { if (inflight[key] === p) delete inflight[key]; });
+}
 // фоновое обновление: если с сайта пришло другое — тихо перерисовываем экран
 function revalidate(key, path) {
   if (revalidating.has(key)) return;
   revalidating.add(key); topSpin();
-  api(path).then((fresh) => {
+  const prev = cache[key];
+  (inflight[key] || api(path)).then((fresh) => { // уже качается заранее — ждём тот же ответ
+    if (fresh === undefined) return;
+    if (cache[key] === fresh) cache[key] = prev; // prefetch успел положить новое — сравниваем с тем, что на экране
     const changed = JSON.stringify(fresh) !== JSON.stringify(cache[key]);
     cache[key] = fresh; keep(key, fresh);
     // перерисовка «с нуля»: экраны вроде главной дорисовывают блоки после показа, и одинаковая разметка не повод пропустить
@@ -1347,7 +1360,11 @@ async function loadMaxes() {
   if (cache.maxes) return cache.maxes;
   if (maxesPending) return maxesPending;
   const st = stored('maxes');
-  if (!netOnly && st?.data && Date.now() - st.at < 864e5) return (cache.maxes = st.data);
+  // максимумы задаются в силлабусе один раз на семестр, а скачать их — по запросу на каждую группу (у студента их ~18,
+  // ~4 с очереди на сайте). Поэтому раз в неделю — или сразу, если в журнале появилась группа, которой нет в памяти.
+  const g = cache.grades ?? stored('grades');
+  const known = (d) => !g || g.subjects.every((s) => (s.parts || []).every((p) => !/^\d+$/.test(p.group || '') || p.group in d));
+  if (!netOnly && st?.data && Date.now() - st.at < 7 * 864e5 && known(st.data)) return (cache.maxes = st.data);
   const generation = cacheGeneration;
   const pending = (async () => {
     try {
@@ -1705,7 +1722,7 @@ Object.assign(VIEWS, {
       </div>
       <div class="privacy"><span>🔒</span><span>${t('privacy_app')}</span></div>
       <button class="btn wide" id="logout" style="background:var(--bad);margin-top:14px">${t('logout')}</button>
-      <div class="mute" style="text-align:center;margin-top:12px">${t('version')} 0.17.1</div>`;
+      <div class="mute" style="text-align:center;margin-top:12px">${t('version')} 0.17.3</div>`;
   },
 });
 
@@ -2007,8 +2024,8 @@ const BIND = {
     };
     await Promise.all([hero(), last()]);
     saveSnap();
-    setTimeout(() => { if (S.route === 'home') { if (!cache.umkd) api('/api/umkd').then((d) => { cache.umkd = d; keep('umkd', d); }).catch(() => {}); loadMaxes();
-      for (const [k, p] of [['card', '/api/card'], ['accounts', '/api/accounts']]) if (!cache[k] && !stored(k)) api(p).then((d) => { keep(k, d); }).catch(() => {}); } }, 1500);
+    setTimeout(() => { if (S.route === 'home') { prefetch('umkd', '/api/umkd'); loadMaxes();
+      prefetch('card', '/api/card'); prefetch('accounts', '/api/accounts'); } }, 1500);
     if (alive() && offline) m.querySelector('#netwarn').innerHTML = `<div class="warn">📡 ${navigator.onLine ? t('site_down') : t('offline')}</div>`;
   },
   // свайп по любому месту экрана: день едет за пальцем, следующий уже стоит рядом; подсветка дня едет вместе с ним

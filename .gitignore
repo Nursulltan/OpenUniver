@@ -21,3 +21,5 @@ kaznu-test/eservices-layout-check.png
 
 # веб-версия: сборка
 kaznu-web/www/
+/Аудит-запросов.md
+kaznu-web/bench/audit/out.js

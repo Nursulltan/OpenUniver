@@ -61,14 +61,22 @@ export class MobileApi {
     this.language = language;
     this.reset();
   }
-  reset() { this.generation = (this.generation || 0) + 1; this.jar = {}; this.authenticated = false; this.optimistic = false; this.loginPending = null; this.cache = new Map(); }
+  reset() { this.generation = (this.generation || 0) + 1; this.jar = {}; this.authenticated = false; this.optimistic = false; this.loginPending = null; this._probe = null; this.cache = new Map(); }
   // Сессия API осталась с прошлого запуска (куки хранятся на телефоне): пробуем её сразу, без входа — на запрос
   // меньше при каждом открытии. Не подошла — get() войдёт заново и повторит запрос.
   resume() { this.authenticated = true; this.optimistic = true; }
   forget() { this.cache.clear(); }
-  async request(path, params = {}) {
+  // API — тот же ASP.NET с сессией (ASP.NET_SessionId), что и сайт: запросы одной сессии он выполняет по одному,
+  // а одновременные ещё и ждут друг друга. Поэтому шлём по одному (проверка: kaznu-web/bench/real-timing.mjs).
+  request(path, params = {}) {
+    const generation = this.generation; // вышли из аккаунта, пока запрос ждал очереди, — он не уйдёт
+    const run = (this._tail || Promise.resolve()).then(() => this._send(path, params, generation));
+    this._tail = run.catch(() => {});
+    return run;
+  }
+  async _send(path, params = {}, generation = this.generation) {
     if (!/^(student\/[A-Za-z0-9]+|user\/login)\/$/.test(path)) throw new ApiError('path');
-    const generation = this.generation;
+    if (generation !== this.generation) throw new ApiError('cancelled');
     const body = new URLSearchParams({ culture: { kz: 'kk-KZ', ru: 'ru-RU', en: 'en-US' }[this.language()] || 'ru-RU', ...params }).toString();
     const headers = { 'content-type': 'application/x-www-form-urlencoded' };
     let res;
@@ -108,7 +116,11 @@ export class MobileApi {
     const hit = this.cache.get(key);
     if (hit && (hit.pending || Date.now() - hit.at < ttl)) return hit.promise;
     const entry = { pending: true, at: 0 };
+    // сохранённую сессию проверяет первый запрос; остальные ждут его ответа (иначе при устаревшей сессии
+    // каждый из них получал отказ и повторялся после входа)
+    const isProbe = this.optimistic && !this._probe;
     entry.promise = (async () => {
+      if (!isProbe && this.optimistic && this._probe) await this._probe.catch(() => {});
       await this.login();
       const resumed = this.optimistic;
       try { const data = await this.request(path, params); this.optimistic = false; return data; }
@@ -126,6 +138,7 @@ export class MobileApi {
       throw e;
     });
     this.cache.set(key, entry);
+    if (isProbe) this._probe = entry.promise;
     return entry.promise;
   }
 }

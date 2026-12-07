@@ -92,6 +92,7 @@ export class Univer {
     this.mobile = new MobileApi({ transport, credentials: () => this.creds, language: () => this.lang || 'ru' });
     this._apiBackoff = new Map();
     this.dataSources = {};
+    this._queue = []; this._active = false; // очередь запросов к сайту, см. _fetch
   }
 
   // An unavailable/changed API must not remove an existing screen. Retry it after a minute.
@@ -119,7 +120,29 @@ export class Univer {
     }
   }
 
-  async _fetch(path, opts = {}) {
+  // Сайт обрабатывает запросы одной сессии строго по одному: одновременные ждут друг друга, да ещё с паузами
+  // (замер: 5 страниц по очереди — 0,6 с, те же 5 одновременно — 2,2 с). Поэтому к сайту идёт один запрос за раз.
+  // bg — фоновый запрос (максимальные баллы, проверка новых оценок): пропускает вперёд то, что ждёт пользователь.
+  _fetch(path, opts = {}) {
+    return new Promise((resolve, reject) => { this._queue.push({ path, opts, resolve, reject }); this._pump(); });
+  }
+  _pump() {
+    if (this._active || !this._queue.length) return;
+    const i = this._queue.findIndex((j) => !j.opts.bg);
+    const job = this._queue.splice(i < 0 ? 0 : i, 1)[0];
+    this._active = true;
+    let done = false;
+    const next = () => { if (done) return; done = true; clearTimeout(guard); this._active = false; this._pump(); };
+    const guard = setTimeout(next, 15000); // зависший ответ не держит очередь вечно
+    (async () => {
+      const res = await this._send(job.path, job.opts);
+      // страницу дочитываем, пока держим очередь: сайт отпускает сессию, только когда отдал ответ целиком
+      if (!job.opts.binary) { const text = await res.text(); res.text = async () => text; }
+      return res;
+    })().then(job.resolve, job.reject).finally(next);
+  }
+
+  async _send(path, opts = {}) {
     let url = path.startsWith('http') ? path : BASE + path;
     if (this.transport) return this.transport(url, { ...opts, headers: { 'user-agent': UA, ...opts.headers } });
     let method = opts.method ?? 'GET';
@@ -134,7 +157,7 @@ export class Univer {
         },
       });
       this._store(res);
-      if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      if (!opts.noRedirect && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
         url = new URL(res.headers.get('location'), url).href;
         method = 'GET'; body = undefined;
         continue;
@@ -164,7 +187,9 @@ export class Univer {
     const fields = buildLoginFields(page, key, login, password);
     // Как при отправке формы браузером: без кнопки submit, но с Referer и Origin (без них сайт падает с ошибкой).
     const body = new URLSearchParams(fields.filter(([name]) => name !== key)).toString();
-    await this._fetch('/user/login/', { method: 'POST', body, headers: { referer: BASE + '/user/login?ReturnUrl=%2f', origin: BASE } });
+    // noRedirect: после входа сайт ведёт на новости — страницу в 17 МБ; на телефоне она качалась минутами, и всё ждало.
+    // Куки входа приходят уже в ответе на этот запрос, а сам вход проверяем ниже на маленькой странице.
+    await this._fetch('/user/login/', { method: 'POST', body, noRedirect: true, headers: { referer: BASE + '/user/login?ReturnUrl=%2f', origin: BASE } });
     const check = await (await this._fetch('/student/bachelor/')).text();
     if (!/\/user\/logout/.test(check)) {
       throw new UniverError('bad_credentials', 'Неверный логин или пароль');
@@ -172,7 +197,7 @@ export class Univer {
     this.creds = { login, password };
     this.loggedIn = true;
     this._gen++;
-    if (this.lang) await this._fetch(`/lang/change/${this.lang}/`);
+    if (this.lang) await this._fetch(`/lang/change/${this.lang}/`, { noRedirect: true }); // дальше сайт ведёт на новости (17 МБ)
   }
 
   // Повторный вход, когда сайт забыл сессию (телефон долго держал приложение свёрнутым).
@@ -192,28 +217,29 @@ export class Univer {
   }
 
   // Страница с повторным входом, если сессия истекла.
-  async html(path, maxAge = this._ttl(path)) {
+  async html(path, maxAge = this._ttl(path), bg = false) {
     const key = (this.lang || '') + path;
     const c = this._pages.get(key);
     if (c && (c.pending || Date.now() - c.at < maxAge)) return c.p;
     const entry = { at: Date.now(), pending: true };
-    entry.p = this._html(path).then(
+    entry.p = this._html(path, bg).then(
       (text) => { entry.pending = false; entry.at = Date.now(); return text; },
       (e) => { if (this._pages.get(key) === entry) this._pages.delete(key); throw e; },
     );
     this._pages.set(key, entry);
     return entry.p;
   }
-  _ttl(path) { return /^\/student\/(attestation\/?|attendance\/full\/?)$/.test(path) ? 3000 : 60000; }
+  // одна страница нужна нескольким разделам (журнал — оценкам, преподавателям, проверке новых оценок): минуту берём из памяти
+  _ttl() { return 60000; }
   // забыть скачанные страницы (обновление свайпом, отправка анкеты, выход)
   forget() { this._pages.clear(); this.mobile.forget(); this._apiBackoff.clear(); this._max = {}; }
 
-  async _html(path) {
+  async _html(path, bg) {
     if (!this.loggedIn && !this.creds) throw new UniverError('not_logged_in', 'Сначала войдите');
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this._loginP) await this._loginP.catch(() => {}); // идёт повторный вход — дождёмся его
       const gen = this._gen;
-      const res = await this._fetch(path);
+      const res = await this._fetch(path, { bg });
       if (!res.ok) throw new UniverError('network', `Сайт ответил ${res.status}`);
       const text = await res.text();
       if (/id="login_frm"/.test(text) && !/\/user\/logout/.test(text)) {
@@ -234,7 +260,7 @@ export class Univer {
   async setLang(lang) {
     if (!['kz', 'ru', 'en'].includes(lang)) throw new UniverError('input', 'Неизвестный язык');
     this.lang = lang;
-    if (this.loggedIn) await this._fetch(`/lang/change/${lang}/`);
+    if (this.loggedIn) await this._fetch(`/lang/change/${lang}/`, { noRedirect: true });
   }
 
   // Блоки «Ошибки» со страницы (например, «пройдите анкетирование»).
@@ -262,8 +288,7 @@ export class Univer {
       const who = clean($('a[href="/user/pass/"]').first().text());
       return { name: who.replace(/\s*\(.*\)\s*$/, '') || clean(fields.student), login: this.creds?.login || '',
         course: value('course_num'), specialty: value('speciality'), faculty: value('faculty'),
-        gpa: text.match(/(?:Общий|Жалпы|Total|Overall|General|Cumulative)\s*GPA\s*=\s*([\d.,]+)/i)?.[1] ?? '',
-        yearStart: Number(text.match(/(\d{4})-\d{4}/)?.[1] ?? new Date().getFullYear()), warnings: this._warnings($) };
+        gpa: gpaOf(text), yearStart: yearOf(text), warnings: this._warnings($) };
     }, () => this._profileHtml());
   }
 
@@ -287,19 +312,16 @@ export class Univer {
       course: text.match(/\((\d)\s+[^\d,()]+,\s*\d+\s+[^\d()]+\)/)?.[1] ?? '',
       specialty: pick(/Специальност|Мамандығ|Мамандық|бағдарлама|программа|Speciality|Specialty|program/i),
       faculty: pick(/Факультет|Faculty/i),
-      gpa: text.match(/(?:Общий|Жалпы|Total|Overall|General|Cumulative)\s*GPA\s*=\s*([\d.,]+)/i)?.[1] ?? '',
-      yearStart: Number(text.match(/(\d{4})-\d{4}/)?.[1] ?? new Date().getFullYear()),
+      gpa: gpaOf(text),
+      yearStart: yearOf(text),
       warnings: this._warnings($),
     };
   }
 
   async schedule() {
     return this._preferApi('schedule', async () => {
-      // Three requests at a time; avoid flooding the university server with all six days.
-      const week = [];
-      for (let start = 1; start <= 6; start += 3) {
-        week.push(...await Promise.all([start,start+1,start+2].map(day => this.mobile.get('student/schedule/', { day: String(day) }, 300000))));
-      }
+      // шесть дней ставим в очередь сразу; API выполнит их по одному без пауз между ними
+      const week = await Promise.all([1, 2, 3, 4, 5, 6].map(day => this.mobile.get('student/schedule/', { day: String(day) }, 300000)));
       return mapSchedule(week, this.lang || 'ru');
     }, () => this._scheduleHtml());
   }
@@ -361,7 +383,7 @@ export class Univer {
   async grades() {
     // Verified API attestation can report RK2=0 while the live HTML journal has current marks.
     // Keep the complete journal (task hints, syllabus group IDs and authoritative RK totals).
-    const [att, jr, prof] = await Promise.all([this.html('/student/attestation/'), this.journal(), this.profile()]);
+    const [att, jr] = await Promise.all([this.html('/student/attestation/'), this.journal()]);
     const $ = cheerio.load(att);
     const subjects = [];
     leaf($, 'table.inner').each((_, t) => {
@@ -387,11 +409,12 @@ export class Univer {
         subjects.push({ name: j.name, rk1: j.rk?.[1] ?? '', rk2: j.rk?.[2] ?? '', parts: j.parts, period: j.period, absences: absences(j.parts) });
       }
     }
-    return { gpa: prof.gpa, yearStart: prof.yearStart, subjects, warnings: [...new Set([...this._warnings($), ...jr.warnings])] };
+    const text = $('body').text();
+    return { gpa: gpaOf(text), yearStart: yearOf(text), subjects, warnings: [...new Set([...this._warnings($), ...jr.warnings])] };
   }
 
-  async journal(maxAge) {
-    const $ = cheerio.load(await this.html('/student/attendance/full/', maxAge));
+  async journal(maxAge, bg) {
+    const $ = cheerio.load(await this.html('/student/attendance/full/', maxAge, bg));
     const warnings = this._warnings($);
     const subjects = [];
     const mt = $('table.mt').toArray().find((t) => $(t).find('tr.top').length > 1 && $(t).find('table.inner th[rowspan]').length);
@@ -509,7 +532,7 @@ export class Univer {
     const maxes = this._max ??= {};
     await Promise.all(groups.filter((g) => !maxes[g]).map(async (g) => {
       try {
-        const res = await this._fetch(`/student/interactive/syllabus/bind/ajax/${g}/`, { method: 'POST', body: '', headers: { 'x-requested-with': 'XMLHttpRequest' } });
+        const res = await this._fetch(`/student/interactive/syllabus/bind/ajax/${g}/`, { method: 'POST', body: '', headers: { 'x-requested-with': 'XMLHttpRequest' }, bg: true });
         const j = JSON.parse(await res.text());
         const $ = cheerio.load(j.obj || '');
         const map = {};
@@ -588,6 +611,8 @@ export class Univer {
 
   // Зачётная книжка: оценки за сессию по семестрам.
   async session() {
+    // обе страницы ставим в очередь сразу: вторая уйдёт, пока разбирается первая
+    const planP = this.html('/student/educplan/'); planP.catch(() => {}); // ошибку покажет await ниже
     const $ = cheerio.load(await this.html('/student/recbook/'));
     const table = leaf($, 'table').toArray().find((t) => $(t).find('tr').toArray().some((tr) => $(tr).find('td').length >= 11));
     const semesters = [];
@@ -603,7 +628,7 @@ export class Univer {
       }
     }
     // Семестры -> учебные годы. Год поступления берём из шапки учебного плана.
-    const $p = cheerio.load(await this.html('/student/educplan/'));
+    const $p = cheerio.load(await planP);
     const cells = $p('table.xp td').toArray().map((td) => clean($p(td).text()));
     const adm = Number(cells[cells.findIndex((c) => /поступ|түскен|entrance/i.test(c)) + 1]) || 0;
     const years = [];
@@ -872,6 +897,10 @@ function splitKind(s) {
   const m = s.match(/^(.*?)\s*\(([^()]*)\)\s*$/);
   return m ? { name: m[1], kind: m[2] } : { name: s, kind: '' };
 }
+
+// общий GPA и год начала учебного года из текста страницы аттестации
+const gpaOf = (text) => text.match(/(?:Общий|Жалпы|Total|Overall|General|Cumulative)\s*GPA\s*=\s*([\d.,]+)/i)?.[1] ?? '';
+const yearOf = (text) => Number(text.match(/(\d{4})-\d{4}/)?.[1] ?? new Date().getFullYear());
 
 const keyName = (x) => String(x).toLowerCase().replace(/\s+/g, ' ').trim();
 

@@ -1,5 +1,5 @@
 // Замер скорости на настоящем сайте университета — запускаете сами, у себя:
-//   node kaznu-web/bench/real-timing.mjs "C:/Users/saken/Desktop/логин.txt" "C:/Users/saken/Desktop/Пароль.txt"
+//   node kaznu-web/bench/real-timing.mjs <файл с логином> <файл с паролем>
 // Логин и пароль читаются из файлов и уходят только на univer.kaznu.kz / univerapi.kaznu.kz (как в приложении).
 // На экран выводится ТОЛЬКО время и размер ответов — ни оценок, ни имени, ни пароля.
 import { readFileSync } from 'node:fs';
@@ -39,6 +39,14 @@ u._fetch = origFetch; u.forget();
 // разбор страниц без сети: второй вызов берёт страницы из памяти Univer
 await u.grades(); const p0 = performance.now(); u._pages.forEach((e) => { e.at = Date.now(); }); await u.grades(); const parse = Math.round(performance.now() - p0);
 
+// Пускают ли сайт и API запросы одной сессии параллельно? (сайт — нет: одновременные ждут друг друга)
+const page = () => u._send('/student/umkd/').then((r) => r.text());
+let t = performance.now(); for (let i = 0; i < 5; i++) await page(); const htmlSeq = Math.round(performance.now() - t);
+t = performance.now(); await Promise.all([1, 2, 3, 4, 5].map(page)); const htmlPar = Math.round(performance.now() - t);
+const day = (d) => u.mobile._send('student/schedule/', { day: String(d) }); // мимо очереди приложения
+t = performance.now(); for (const d of [1, 2, 3, 4, 5, 6]) await day(d); const apiSeq = Math.round(performance.now() - t);
+t = performance.now(); await Promise.all([1, 2, 3, 4, 5, 6].map(day)); const apiPar = Math.round(performance.now() - t);
+console.log(`Сайт, 5 страниц: по очереди ${htmlSeq} мс, одновременно ${htmlPar} мс. API, 6 дней расписания: по очереди ${apiSeq} мс, одновременно ${apiPar} мс`);
 console.table(rows.map(([name, ms, size, st]) => ({ раздел: name, 'мс': ms, 'размер, байт': size, итог: st })));
 console.log(`HTML-запросов к сайту после входа: ${reqs - n0}, суммарно в сети: ${Math.round(net)} мс`);
 console.log(`Всё сразу параллельно: ${all} мс. Разбор оценок без сети: ${parse} мс`);
