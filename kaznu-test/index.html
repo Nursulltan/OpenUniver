@@ -597,6 +597,24 @@
 </head>
 <body>
 <div class="phone" id="app"></div>
+<script>
+// Снимок главной: последняя главная рисуется в первые миллисекунды, ещё до загрузки скриптов приложения.
+// Через долю секунды её заменяет настоящая. Не показываем, если стоит блокировка кодом (оценки не должны
+// мелькнуть до ввода кода) и в просмотре дизайна.
+(function () {
+  try {
+    if (/[?&]preset=/.test(location.search)) return;
+    var s = JSON.parse(localStorage.getItem('settings') || '{}');
+    if (localStorage.getItem('lock:secret') && s.lock && s.lock.type !== 'none') return;
+    var snap = JSON.parse(localStorage.getItem('pc:snap') || 'null');
+    if (!snap || !snap.html) return;
+    var r = document.documentElement;
+    if (snap.style) r.setAttribute('style', snap.style);
+    for (var k in snap.data || {}) r.dataset[k] = snap.data[k];
+    document.getElementById('app').innerHTML = snap.html;
+  } catch (e) { /* нет снимка — обычный запуск */ }
+})();
+</script>
 <script src="/i18n.js"></script>
 <script src="/design.js"></script>
 <script src="/lock.js"></script>
@@ -891,6 +909,17 @@ function updateNav() {
   const ind = shell.nav.querySelector('.ind');
   ind.style.opacity = idx < 0 ? '0' : '1';
   if (idx >= 0) ind.style.transform = `translateX(${idx * 100}%)`;
+}
+// Сохранить главную для мгновенного показа при следующем запуске (см. скрипт сразу после #app).
+// Фото-фон — временная ссылка на файл, после перезапуска она не работает: в снимке его нет, фон догрузится сам.
+function saveSnap() {
+  clearTimeout(saveSnap.t);
+  saveSnap.t = setTimeout(() => {
+    if (isPreview || !shell || S.route !== 'home' || S.stack.length || !S.page || app.querySelector('.sheet-bg, .phed')) return;
+    const html = `<div class="pages">${S.page.outerHTML}</div>${shell.nav.outerHTML}`;
+    const style = (document.documentElement.getAttribute('style') || '').replace(/url\("blob:[^"]*"\)/g, 'none');
+    lsSet('pc:snap', JSON.stringify({ html, style, data: { ...document.documentElement.dataset } }));
+  }, 700);
 }
 function makePage(route, params) {
   const isTab = isTabRoute(route);
@@ -1676,7 +1705,7 @@ Object.assign(VIEWS, {
       </div>
       <div class="privacy"><span>🔒</span><span>${t('privacy_app')}</span></div>
       <button class="btn wide" id="logout" style="background:var(--bad);margin-top:14px">${t('logout')}</button>
-      <div class="mute" style="text-align:center;margin-top:12px">${t('version')} 0.17.0</div>`;
+      <div class="mute" style="text-align:center;margin-top:12px">${t('version')} 0.17.1</div>`;
   },
 });
 
@@ -1977,6 +2006,7 @@ const BIND = {
       });
     };
     await Promise.all([hero(), last()]);
+    saveSnap();
     setTimeout(() => { if (S.route === 'home') { if (!cache.umkd) api('/api/umkd').then((d) => { cache.umkd = d; keep('umkd', d); }).catch(() => {}); loadMaxes();
       for (const [k, p] of [['card', '/api/card'], ['accounts', '/api/accounts']]) if (!cache[k] && !stored(k)) api(p).then((d) => { keep(k, d); }).catch(() => {}); } }, 1500);
     if (alive() && offline) m.querySelector('#netwarn').innerHTML = `<div class="warn">📡 ${navigator.onLine ? t('site_down') : t('offline')}</div>`;
