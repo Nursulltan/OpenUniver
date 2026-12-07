@@ -83,8 +83,17 @@ const FONTS = {
 };
 let photoURL = null, photoSize = null; // обработанное фото фона (размытие/яркость уже «вшиты» в картинку)
 
+// Экономный режим: без размытия под карточками и меню (самое тяжёлое для слабого телефона — оно пересчитывается
+// на каждый кадр прокрутки). Вместо размытия карточки становятся плотнее. «Авто» — включается на слабых телефонах.
+const weakDevice = () => (navigator.deviceMemory || 8) <= 4 || (navigator.hardwareConcurrency || 8) <= 4;
+const liteOn = () => settings.perf === 'on' || ((settings.perf || 'auto') === 'auto' && weakDevice());
 // карточки: фон, рамка, тень, размытие
 function cardVars(style, dark) {
+  const v = cardVarsFull(style, dark);
+  if (liteOn()) { v.filter = 'none'; v.bg = v.bg.replace(/var\(--card\) (\d+)%/, (m, n) => `var(--card) ${Math.max(Number(n), 88)}%`); }
+  return v;
+}
+function cardVarsFull(style, dark) {
   const a = dv('alpha'), blur = dv('blur'), sh = SHADOWS[dv('shadow')] || '';
   const solidBg = a >= 100 ? 'var(--card)' : `color-mix(in srgb, var(--card) ${a}%, transparent)`;
   const join = (...xs) => xs.filter(Boolean).join(', ') || 'none';
@@ -170,6 +179,9 @@ function applyDesign(darkWanted) {
     brutal: { bg: 'var(--card)', border: '2px solid var(--ink)', filter: 'none', shadow: '4px 4px 0 var(--ink)' },
     neon: { bg: 'color-mix(in srgb, var(--card) 70%, transparent)', border: '1px solid color-mix(in srgb, var(--acc) 55%, transparent)', filter: 'blur(20px)', shadow: '0 0 22px color-mix(in srgb, var(--acc) 30%, transparent)' },
   }[skin];
+  const lite = liteOn();
+  if (lite) { nav.filter = 'none'; nav.bg = nav.bg.replace(/var\(--card\) (\d+)%/, 'var(--card) 94%'); }
+  if (lite) root.dataset.lite = '1'; else delete root.dataset.lite;
   set('--nav-bg', nav.bg); set('--nav-border', nav.border); set('--nav-filter', nav.filter); set('--nav-shadow', nav.shadow);
   // главная карточка
   const hero = dv('hero');
@@ -194,9 +206,23 @@ function setPreset(name) {
 addEventListener('resize', () => { if (dv('bg') === 'photo') document.documentElement.style.setProperty('--page-bg-size', photoBgSize()); });
 
 // ---------- фото на фон ----------
-// Оригинал (уменьшенный до 1440px) хранится на устройстве; размытие, яркость и насыщенность «вшиваются»
-// в отдельную копию — телефону не приходится размывать фон на лету при каждом движении экрана.
-const PHOTO_KEY = 'design:photo0', PHOTO_DONE = 'design:photo';
+// Оригинал (уменьшенный до 1440px) и обработанная копия (размытие, яркость и насыщенность уже «вшиты» —
+// телефону не приходится размывать фон на лету) лежат в IndexedDB как файлы. Раньше они хранились строками
+// в localStorage, где на всё приложение ~5 МБ: когда память занимал кэш разделов, новое фото молча не сохранялось.
+const PHOTO_KEY = 'design:photo0', PHOTO_DONE = 'design:photo'; // старые ключи localStorage — переносим и удаляем
+let photoSrcURL = null; // оригинал фото (адрес файла в памяти); null — фото не выбрано
+let photoDbP = null;
+const photoDb = () => (photoDbP ??= new Promise((res, rej) => {
+  const r = indexedDB.open('open-univer-design', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('photo');
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+}));
+const photoTx = async (mode, fn) => { const db = await photoDb(); return new Promise((res, rej) => { const tx = db.transaction('photo', mode); const q = fn(tx.objectStore('photo')); tx.oncomplete = () => res(q?.result); tx.onerror = tx.onabort = () => rej(tx.error); }); };
+const photoGet = (k) => photoTx('readonly', (s) => s.get(k)).catch(() => null);
+const photoPut = (k, v) => photoTx('readwrite', (s) => s.put(v, k));
+const canvasBlob = (cv, q) => new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('toBlob'))), 'image/jpeg', q));
+const dataUrlBlob = (u) => { const [h, b] = u.split(','), bin = atob(b), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return new Blob([a], { type: h.match(/:(.*?);/)?.[1] || 'image/jpeg' }); };
+const swapUrl = (old, blob) => { if (old?.startsWith('blob:')) setTimeout(() => URL.revokeObjectURL(old), 3000); return URL.createObjectURL(blob); };
 function loadImage(src) { return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; }); }
 async function setPhotoFile(file) {
   const url = URL.createObjectURL(file);
@@ -205,14 +231,16 @@ async function setPhotoFile(file) {
     const k = Math.min(1, 1440 / Math.max(im.width, im.height));
     const cv = document.createElement('canvas'); cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k);
     cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
-    localStorage.setItem(PHOTO_KEY, cv.toDataURL('image/jpeg', 0.86));
+    const blob = await canvasBlob(cv, 0.86);
+    await photoPut('src', blob).catch(() => {}); // не сохранилось — фото всё равно встанет до перезапуска
+    photoSrcURL = swapUrl(photoSrcURL, blob);
     const d = designOf(); delete d.phZoom; delete d.phX; delete d.phY; // новое фото — с центра
   } finally { URL.revokeObjectURL(url); }
   await processPhoto();
 }
 let photoJob = 0;
 async function processPhoto() {
-  const src = localStorage.getItem(PHOTO_KEY);
+  const src = photoSrcURL;
   if (!src) { photoURL = null; photoSize = null; return; }
   const job = ++photoJob;
   const im = await loadImage(src);
@@ -223,18 +251,36 @@ async function processPhoto() {
   x.filter = `blur(${b}px) brightness(${br}%) saturate(${sat}%)`;
   const m = b * 2; // края при размытии не должны просвечивать
   x.drawImage(im, -m, -m, cv.width + m * 2, cv.height + m * 2);
-  photoURL = cv.toDataURL('image/jpeg', 0.85);
+  const blob = await canvasBlob(cv, 0.85);
+  if (job !== photoJob) return;
+  photoURL = swapUrl(photoURL, blob);
   photoSize = { w: im.width, h: im.height };
-  try { localStorage.setItem(PHOTO_DONE, JSON.stringify({ url: photoURL, w: im.width, h: im.height, key: `${b}|${br}|${sat}` })); } catch { /* места мало — обработаем при запуске */ }
+  await photoPut('done', { blob, w: im.width, h: im.height }).catch(() => {}); // не сохранилось — обработаем при запуске
   if (dv('bg') === 'photo') applySettings();
 }
-// при запуске — готовая обработанная копия
-(function restorePhoto() {
-  try { const p = JSON.parse(localStorage.getItem(PHOTO_DONE) || 'null'); if (p?.url) { photoURL = p.url; photoSize = { w: p.w, h: p.h }; } } catch { /* нет фото */ }
+// при запуске — готовая обработанная копия (и перенос фото из старого хранилища)
+const photoReady = (async function restorePhoto() {
+  try {
+    const old0 = localStorage.getItem(PHOTO_KEY);
+    if (old0) {
+      await photoPut('src', dataUrlBlob(old0));
+      const p = JSON.parse(localStorage.getItem(PHOTO_DONE) || 'null');
+      if (p?.url) await photoPut('done', { blob: dataUrlBlob(p.url), w: p.w, h: p.h });
+      localStorage.removeItem(PHOTO_KEY); localStorage.removeItem(PHOTO_DONE);
+    }
+  } catch { /* перенос не удался — старые ключи остаются до следующего запуска */ }
+  try {
+    const src = await photoGet('src');
+    if (!src) return;
+    photoSrcURL = URL.createObjectURL(src);
+    const done = await photoGet('done');
+    if (done?.blob) { photoURL = URL.createObjectURL(done.blob); photoSize = { w: done.w, h: done.h }; if (dv('bg') === 'photo') applySettings(); }
+    else await processPhoto();
+  } catch { /* нет фото */ }
 })();
 // основной цвет с фото: средний из насыщенных пикселей
 async function accentFromPhoto() {
-  const src = localStorage.getItem(PHOTO_KEY); if (!src) return null;
+  const src = photoSrcURL; if (!src) return null;
   const im = await loadImage(src);
   const cv = document.createElement('canvas'); cv.width = 40; cv.height = 40;
   const x = cv.getContext('2d'); x.drawImage(im, 0, 0, 40, 40);
@@ -257,7 +303,7 @@ async function accentFromPhoto() {
 // «призрак» интерфейса, чтобы сразу видеть, как читаются карточки. Эффекты видны сразу, а «вшиваются» по «Готово».
 const PH_KEYS = ['phZoom', 'phX', 'phY', 'phBlur', 'phBright', 'phSat', 'phTint', 'phTintA'];
 async function photoEditor(onDone) {
-  const src = localStorage.getItem(PHOTO_KEY); if (!src) return;
+  const src = photoSrcURL; if (!src) return;
   const im = await loadImage(src);
   const app = document.getElementById('app'), pg = app.querySelector('.pages') || app;
   const before = Object.fromEntries(PH_KEYS.map((k) => [k, designOf()[k]]));
@@ -652,10 +698,10 @@ function designView() {
         ['system', t('dz_auto'), '<span class="ex-theme ex-auto"><b></b><i></i><i></i></span>']], 3, settings.theme, 'data-dtheme'))}
       ${field(t('dz_accent'), t('dz_accent_h'), `<div class="dz-acc">${ACCENTS.map((a) => `<button data-dacc="${a}" class="${settings.accent === a ? 'on' : ''}" style="--c:${a}"></button>`).join('')}
           <button class="dz-acc-wheel${ACCENTS.includes(settings.accent) ? '' : ' on'}" data-dacc-wheel style="--c:${settings.accent}"><span></span><em>${t('dz_custom')}</em></button></div>
-        ${localStorage.getItem(PHOTO_KEY) ? `<button class="btn ghost wide" data-dphoto-acc style="margin-top:12px">${t('d_photo_acc')}</button>` : ''}`)}`,
+        ${photoSrcURL ? `<button class="btn ghost wide" data-dphoto-acc style="margin-top:12px">${t('d_photo_acc')}</button>` : ''}`)}`,
 
     bg: () => {
-      const bgk = dv('bg'), hasPhoto = !!localStorage.getItem(PHOTO_KEY);
+      const bgk = dv('bg'), hasPhoto = !!photoSrcURL;
       const pgEl = document.querySelector('.pages'), PW = pgEl?.offsetWidth || 390, PH = pgEl?.offsetHeight || 760, TW = 132;
       const sw = (kind) => `<span class="ex-swatch" style="background:${kind === 'photo' ? (hasPhoto && photoURL ? `center/cover url('${photoURL}')` : 'var(--line)') : kind === 'color' ? 'var(--bg)' : pageBg(kind, dark)}">${kind === 'photo' && !(hasPhoto && photoURL) ? dzIcon(DZ_TABS[2][1]) : ''}</span>`;
       return `${field(t('d_bg_kind'), t('dz_bgkind_h'), tiles('bg', [['color', t('d_bg_style'), sw('color')], ['solid', t('d_bg_solid'), sw('solid')], ['gradient', t('d_bg_grad'), sw('gradient')],
@@ -731,7 +777,7 @@ function designBind(m) {
       const k = b.dataset.dset; setDesign(k, b.dataset.v); haptic('toggle'); mark(`[data-dset="${k}"]`);
       // от этих выборов зависит, какие ещё настройки показать
       if (['bg', 'card', 'icons'].includes(k)) { touched(); redraw(); }
-      if (k === 'bg' && b.dataset.v === 'photo' && !localStorage.getItem(PHOTO_KEY)) m.querySelector('[data-dphoto]')?.click();
+      if (k === 'bg' && b.dataset.v === 'photo' && !photoSrcURL) m.querySelector('[data-dphoto]')?.click();
       return;
     }
     if (b.dataset.dtheme) { settings.theme = b.dataset.dtheme; applySettings(); haptic('toggle'); touched(); return redraw(); }
@@ -758,7 +804,8 @@ function designBind(m) {
     }
     if (e.target.closest('[data-drange="alpha"]')) return redraw(); // показать/спрятать «Размытие»
     const f = e.target.closest('[data-dphoto]'); if (!f?.files?.[0]) return;
-    await setPhotoFile(f.files[0]); f.value = ''; setDesign('bg', 'photo'); touched(); redraw();
+    try { await setPhotoFile(f.files[0]); } catch { f.value = ''; return toast(t('photo_fail')); }
+    f.value = ''; setDesign('bg', 'photo'); touched(); redraw();
     photoEditor(() => { touched(); redraw(); }); // сразу настроить, как фото встанет
   };
 }

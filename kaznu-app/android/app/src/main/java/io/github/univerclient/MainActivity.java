@@ -12,6 +12,13 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(TactilePlugin.class); // тактильный отклик интерфейса
         registerPlugin(BiometricPlugin.class); // вход по отпечатку или лицу
         super.onCreate(savedInstanceState);
+        // интерфейс не масштабируется щипком и двойным касанием — это приложение, а не сайт
+        if (bridge != null && bridge.getWebView() != null) {
+            android.webkit.WebSettings ws = bridge.getWebView().getSettings();
+            ws.setSupportZoom(false);
+            ws.setBuiltInZoomControls(false);
+            ws.setDisplayZoomControls(false);
+        }
     }
 
     @Override

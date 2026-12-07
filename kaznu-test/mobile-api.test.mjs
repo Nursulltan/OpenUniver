@@ -122,3 +122,30 @@ test('umkd folder uses the API and falls back to the site page when the API fail
   const b = await u.umkdFolder('777', '2026', '1');
   assert.equal(u.dataSources.umkdFolder, 'html'); assert.equal(b.entries[0].id, a.entries[0].id); assert.equal(b.entries[0].href, a.entries[0].href);
 });
+
+test('saved session is used without login; a rejected one relogs once and retries', async () => {
+  let logins = 0, reads = 0, expired = false;
+  const client = new MobileApi(options(async (url) => {
+    if (url.endsWith('user/login/')) { logins++; expired = false; return response(null); }
+    reads++; return expired ? { ok: false, status: 401, text: async () => '' } : response([{ id: 1 }]);
+  }));
+  client.resume();
+  assert.deepEqual(await client.get('student/umkd2/'), [{ id: 1 }]);
+  assert.equal(logins, 0); assert.equal(reads, 1);
+  // следующий запуск: куки на сайте уже истекли — сайт отвечает 401, клиент входит и повторяет
+  client.reset(); client.resume(); expired = true;
+  assert.deepEqual(await client.get('student/umkd2/'), [{ id: 1 }]);
+  assert.equal(logins, 1); assert.equal(reads, 3);
+});
+
+test('after a successful read, ordinary errors are not mistaken for an expired session', async () => {
+  let logins = 0, n = 0;
+  const client = new MobileApi(options(async (url) => {
+    if (url.endsWith('user/login/')) { logins++; return response(null); }
+    return ++n === 1 ? response([]) : { ok: false, status: 500, text: async () => '' };
+  }));
+  client.resume();
+  await client.get('student/umkd2/');
+  await assert.rejects(client.get('student/examSchedule/'), /http_500/);
+  assert.equal(logins, 0);
+});

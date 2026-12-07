@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Open Univer</title>
 <style>
   :root {
@@ -16,6 +16,8 @@
     --bad-soft: #3a1d20; --ok-soft: #173126; --warn-soft: #3a2f15;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  /* без масштабирования: двойное касание не увеличивает, а поворот не раздувает текст (iPhone) */
+  html { touch-action: manipulation; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   html, body { margin: 0; background: #d9dde6; }
   [data-theme="dark"] body, [data-theme="dark"] html { background: #05070a; }
   body { font: var(--fs)/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
@@ -35,6 +37,7 @@
   .ptr.busy i, .spin { animation: rot .8s linear infinite; }
   .spin { width: 22px; height: 22px; border-radius: 99px; border: 2.5px solid var(--acc); border-top-color: transparent; display: inline-block; }
   .top .spin { width: 18px; height: 18px; flex: none; }
+  .spin[hidden] { display: none; }
   .spin.w { border-color: #fff; border-top-color: transparent; }
   .loadbox { display: flex; justify-content: center; align-items: center; gap: 10px; padding: 18px; color: var(--mute); font-size: .9em; }
   @keyframes rot { to { transform: rotate(360deg); } }
@@ -74,6 +77,11 @@
   .page { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--bg); will-change: transform; }
   .page.front { z-index: 2; box-shadow: -10px 0 28px rgba(0,0,0,.10); }
   .page.asleep { visibility: hidden; }
+  /* экономный режим (design.js): никакого размытия «под стеклом», полупрозрачное становится плотным */
+  [data-lite] *, [data-lite] *::before, [data-lite] *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+  [data-lite] .page.front { box-shadow: none; }
+  [data-lite][data-card="glass"] .seg, [data-lite][data-bgkind="photo"] .seg { background: color-mix(in srgb, var(--card) 88%, transparent); }
+  [data-lite][data-hero="glass"] .hero { background: color-mix(in srgb, var(--acc) 86%, transparent); }
   /* листалка: текущая страница и соседняя рядом, едут вместе за пальцем */
   .pg { position: relative; will-change: transform; }
   .pg-nb { position: absolute; top: 0; left: 0; width: 100%; }
@@ -596,6 +604,9 @@
 <script>
 // ---------- общее ----------
 const app = document.getElementById('app');
+// Safari на iPhone не слушается user-scalable=no — запрещаем масштабирование щипком сами
+for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+document.addEventListener('touchmove', (e) => { if (e.touches.length > 1 && e.cancelable) e.preventDefault(); }, { passive: false });
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const DAYS = () => t('days').split(',');
 const DAYS_FULL = () => t('days_full').split(',');
@@ -622,12 +633,14 @@ async function api(path, opts) {
 // профиль, расписание и неделя хранятся на устройстве — главный экран открывается сразу, без сети
 const PERSIST = ['profile', 'schedule', 'week'];
 const stored = (key) => { try { return JSON.parse(localStorage.getItem('pc:' + key) || 'null'); } catch { return null; } };
-// разделы, которые показываем сразу из памяти и обновляем в фоне (оценки сюда не входят — они всегда свежие)
-const SWR = (key) => /^(umkd|exams|teachers|distance|eservices|debts|card|accounts|session|f\w+|ds\d+)$/.test(key);
+// разделы, которые показываем сразу из памяти телефона и тут же обновляем с сайта в фоне. Оценки — тоже:
+// раньше экран ждал сайт (3 страницы, 1,5–3 с, иногда до 8 с); теперь последние известные оценки видны сразу,
+// а пока идёт проверка, в заголовке крутится значок. Пришло новое — экран тихо перерисуется.
+const SWR = (key) => /^(grades|umkd|exams|teachers|distance|eservices|debts|card|accounts|session|f\w+|ds\d+)$/.test(key);
 let netOnly = false; // обновление свайпом: только с сайта, без сохранённого
 const drawKeys = new Set(); // какие данные использует текущий экран
 const revalidating = new Set();
-const keep = (key, v) => { if (PERSIST.includes(key) || SWR(key)) try { localStorage.setItem('pc:' + key, JSON.stringify(v)); } catch { /* память переполнена */ } };
+const keep = (key, v) => { if (PERSIST.includes(key) || SWR(key)) lsSet('pc:' + key, JSON.stringify(v)); };
 async function load(key, path, force) {
   drawKeys.add(key);
   if (cache[key] && !force) return cache[key];
@@ -650,11 +663,12 @@ function revalidate(key, path) {
   api(path).then((fresh) => {
     const changed = JSON.stringify(fresh) !== JSON.stringify(cache[key]);
     cache[key] = fresh; keep(key, fresh);
-    if (changed && drawKeys.has(key) && !app.querySelector('.sheet-bg')) draw(true);
+    // перерисовка «с нуля»: экраны вроде главной дорисовывают блоки после показа, и одинаковая разметка не повод пропустить
+    if (changed && drawKeys.has(key) && !app.querySelector('.sheet-bg')) { if (S.page) S.page._html = null; draw(true); }
   }).catch(() => {}).finally(() => { revalidating.delete(key); topSpin(); });
 }
 // маленькая крутилка в заголовке, пока раздел обновляется в фоне
-function topSpin() { const el = document.getElementById('topspin'); if (el) el.hidden = ![...revalidating].some((k) => drawKeys.has(k)); }
+function topSpin() { const on = [...revalidating].some((k) => drawKeys.has(k)); S.page?.querySelectorAll('[data-topspin]').forEach((el) => { el.hidden = !on; }); }
 const isOffline = (e) => !navigator.onLine || e?.code === 'network';
 const offlineBox = () => `<div class="empty"><div class="ico">📡</div><b>${navigator.onLine ? t('site_down') : t('offline')}</b></div>`;
 const loading = () => `<div class="loadbox"><span class="spin"></span>${t('loading')}</div>`;
@@ -675,7 +689,14 @@ const letterClass = (l) => /^A|^B/.test(l) ? '' : /^C|^D/.test(l) ? 'mid' : 'low
 
 // ---------- настройки ----------
 const ACCENTS = ['#2f6bff', '#7a3cff', '#e0457b', '#f17c1b', '#1f9d55', '#0aa5b8'];
-const settings = Object.assign({ theme: 'system', accent: ACCENTS[0], size: 'm', lang: 'ru', saveTo: 'app', hideGpa: false, hidePhoto: false, homeHide: [], fileNames: 'full', notify: true, motion: 'full', vibe: 'normal' }, JSON.parse(localStorage.getItem('settings') || '{}'));
+// Память localStorage ограничена (~5 МБ). Нет места — убираем кэш разделов (он скачается заново) и пробуем ещё раз.
+function lsSet(k, v) {
+  try { localStorage.setItem(k, v); return true; } catch {
+    Object.keys(localStorage).filter((x) => x.startsWith('pc:') && !/^pc:(profile|schedule|week)$/.test(x)).forEach((x) => localStorage.removeItem(x));
+    try { localStorage.setItem(k, v); return true; } catch { return false; }
+  }
+}
+const settings = Object.assign({ theme: 'system', accent: ACCENTS[0], size: 'm', lang: 'ru', saveTo: 'app', hideGpa: false, hidePhoto: false, homeHide: [], fileNames: 'full', notify: true, motion: 'full', vibe: 'normal', perf: 'auto' }, JSON.parse(localStorage.getItem('settings') || '{}'));
 // 0.7.1: по умолчанию названия файлов показываются полностью
 if (!settings.fnFull) { settings.fileNames = 'full'; settings.fnFull = true; }
 // Просмотр стилей в браузере (галерея design.html): ?preset=…&dark=1&acc=… — только на этот раз, без сохранения
@@ -695,7 +716,7 @@ function applySettings() {
   // множитель длительностей CSS-анимаций (окна, меню, переключатели) — тот же, что у переходов в JS
   document.documentElement.style.setProperty('--m', String({ full: 1, fast: 0.6, off: 0 }[settings.motion] ?? 1));
   document.documentElement.dataset.motion = settings.motion;
-  if (!isPreview) localStorage.setItem('settings', JSON.stringify(settings));
+  if (!isPreview) lsSet('settings', JSON.stringify(settings));
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applySettings);
 applySettings();
@@ -742,7 +763,7 @@ function orderedQuick() {
   const o = settings.homeOrder || [], pos = (k) => { const i = o.indexOf(k); return i < 0 ? 1000 + QUICK.findIndex(([q]) => q === k) : i; };
   return [...QUICK].sort((a, b) => pos(a[0]) - pos(b[0]));
 }
-const saveSettings = () => { if (!isPreview) localStorage.setItem('settings', JSON.stringify(settings)); };
+const saveSettings = () => { if (!isPreview) lsSet('settings', JSON.stringify(settings)); };
 
 // ---------- перестановка плиток главной ----------
 // Зажать плитку → она приподнимается и едет за пальцем; соседи плавно расступаются (FLIP),
@@ -761,7 +782,7 @@ function quickReorder(grid) {
     setTimeout(() => b.classList.remove('pressing'), 360);
   };
   grid.onpointermove = (e) => {
-    if (press && !homeDrag) { press.x = e.clientX; press.y = e.clientY; if (Math.hypot(e.clientX - press.b._x0, e.clientY - press.b._y0) > 9) { press.b.classList.remove('pressing'); cancelPress(); } }
+    if (press && !homeDrag) { press.x = e.clientX; press.y = e.clientY; if (Math.hypot(e.clientX - press.b._x0, e.clientY - press.b._y0) > 7) { press.b.classList.remove('pressing'); cancelPress(); } }
   };
   grid.addEventListener('pointerdown', (e) => { const b = e.target.closest('button[data-go]'); if (b) { b._x0 = e.clientX; b._y0 = e.clientY; } }, true);
   grid.onpointerup = grid.onpointercancel = () => { if (!homeDrag) { press?.b.classList.remove('pressing'); cancelPress(); } };
@@ -876,7 +897,7 @@ function makePage(route, params) {
   const title = params?.title ?? (route === 'home' ? '' : t('t_' + route));
   const el = document.createElement('section');
   el.className = 'page';
-  el.innerHTML = `${title ? `<div class="top">${!isTab ? '<button class="back" data-back>‹</button>' : ''}<h1 class="grow ellip">${esc(title)}</h1></div>` : ''}
+  el.innerHTML = `${title ? `<div class="top">${!isTab ? '<button class="back" data-back>‹</button>' : ''}<h1 class="grow ellip">${esc(title)}</h1><span class="spin" data-topspin hidden></span></div>` : ''}
     <div class="scroll" id="main"><div class="ptr" id="ptr"><i></i></div><div id="body">${route === 'home' ? '' : skel()}</div></div>`;
   el._route = route; el._params = params || {};
   el._body = el.querySelector('#body'); el._main = el.querySelector('.scroll');
@@ -979,7 +1000,7 @@ async function draw(quiet, page = S.page) {
     page._html = html; page._dl = dlVersion;
     body.innerHTML = html;
     if (page === S.page && SEL.size) selUpdate();
-    bindCommon(body);
+    bindCommon(body); topSpin();
     await BIND[route]?.(body, params);
   } catch (e) {
     if (['not_logged_in', 'session_expired'].includes(e.code)) return loginView(e.code === 'session_expired' ? t('expired') : '');
@@ -1167,6 +1188,7 @@ function pullToRefresh(main) {
   };
   const start = (x, y) => { if (busy || main.scrollTop > 0) return; y0 = y; x0 = x; h = 0; mode = null; };
   const move = (x, y, e) => {
+    if (homeDrag) { if (h) { h = 0; put(0, false); } y0 = null; return; } // тащат плитку главной — экран стоит на месте
     if (y0 === null) return;
     const dy = y - y0, dx = x - x0;
     if (mode === null && (Math.abs(dy) > 8 || Math.abs(dx) > 8)) mode = dy > 0 && Math.abs(dy) > Math.abs(dx) && main.scrollTop <= 0 ? 'pull' : 'no';
@@ -1323,7 +1345,7 @@ const VIEWS = {
       <div id="netwarn"></div>
       ${warnBox(p?.warnings)}
       <div class="quick" id="quick">${orderedQuick().filter(([k]) => shown(k)).map(([k]) => `<button data-go="${k}"><span class="i">${ic(k, true)}</span>${t('t_' + k)}</button>`).join('')}</div>
-      ${shown('last') ? `<div class="sec row"><span>${t('last_grades')}</span><span data-tabgo="grades" style="cursor:pointer;color:var(--acc);text-transform:none">${t('t_grades')} ›</span></div>
+      ${shown('last') ? `<div class="sec row"><span style="display:flex;align-items:center;gap:8px">${t('last_grades')}<span class="spin" data-topspin hidden style="width:12px;height:12px;border-width:2px"></span></span><span data-tabgo="grades" style="cursor:pointer;color:var(--acc);text-transform:none">${t('t_grades')} ›</span></div>
       <div class="card" id="last">${loading()}</div>` : ''}
       ${shown('today') ? `<div id="today">${homeFirst.today}</div>` : ''}
       <div class="mute" style="text-align:center;margin:18px 0 4px">🔒 ${t('privacy_short')} · <a href="#" data-terms>${t('terms_title')}</a></div>`;
@@ -1627,6 +1649,7 @@ Object.assign(VIEWS, {
       <div class="sec">${t('motion_sec')}</div>
       <div class="card">
         <div class="opt col"><span>${t('motion')}<div class="mute">${t('motion_sub')}</div></span>${seg('motion', [['full', t('m_full')], ['fast', t('m_fast')], ['off', t('m_off')]])}</div>
+        <div class="opt col"><span>${t('perf')}<div class="mute">${t('perf_sub')}</div></span>${seg('perf', [['auto', t('p_auto')], ['on', t('p_on')], ['off', t('p_off')]])}</div>
         <div class="opt col"><span>${t('vibe')}<div class="mute">${t('vibe_sub')}</div></span>${seg('vibe', [['off', t('v_off')], ['light', t('v_light')], ['normal', t('v_normal')], ['strong', t('v_strong')]])}</div>
       </div>
       <div class="sec">${t('file_names')}</div>
@@ -1653,7 +1676,7 @@ Object.assign(VIEWS, {
       </div>
       <div class="privacy"><span>🔒</span><span>${t('privacy_app')}</span></div>
       <button class="btn wide" id="logout" style="background:var(--bad);margin-top:14px">${t('logout')}</button>
-      <div class="mute" style="text-align:center;margin-top:12px">${t('version')} 0.16.4</div>`;
+      <div class="mute" style="text-align:center;margin-top:12px">${t('version')} 0.17.0</div>`;
   },
 });
 
@@ -2225,8 +2248,12 @@ window.onBackButton = () => {
 
 // Запуск: если вход уже был — сразу показываем интерфейс, данные догружаются (без сети не выкидываем на вход)
 if (!isPreview) lockInit(); // защита входа: экран кода поверх, пока приложение загружается
+// Приложение уже открывали (данные лежат в памяти) — рисуем главную сразу, не дожидаясь, пока телефон
+// достанет логин из защищённого хранилища (на слабых телефонах это до полсекунды пустого экрана).
+const early = !isPreview && !!stored('profile') && render();
 api('/api/status').then(async (st) => {
   if (!st.loggedIn) return loginView();
+  if (early) { await early; return; }
   await render();
   const h = isPreview && location.hash.slice(1); // галерея дизайна открывает нужный экран
   if (h) TABS.some(([k]) => k === h) ? tab(h) : go(h);

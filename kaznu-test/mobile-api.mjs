@@ -61,7 +61,10 @@ export class MobileApi {
     this.language = language;
     this.reset();
   }
-  reset() { this.generation = (this.generation || 0) + 1; this.jar = {}; this.authenticated = false; this.loginPending = null; this.cache = new Map(); }
+  reset() { this.generation = (this.generation || 0) + 1; this.jar = {}; this.authenticated = false; this.optimistic = false; this.loginPending = null; this.cache = new Map(); }
+  // Сессия API осталась с прошлого запуска (куки хранятся на телефоне): пробуем её сразу, без входа — на запрос
+  // меньше при каждом открытии. Не подошла — get() войдёт заново и повторит запрос.
+  resume() { this.authenticated = true; this.optimistic = true; }
   forget() { this.cache.clear(); }
   async request(path, params = {}) {
     if (!/^(student\/[A-Za-z0-9]+|user\/login)\/$/.test(path)) throw new ApiError('path');
@@ -107,9 +110,13 @@ export class MobileApi {
     const entry = { pending: true, at: 0 };
     entry.promise = (async () => {
       await this.login();
-      try { return await this.request(path, params); }
+      const resumed = this.optimistic;
+      try { const data = await this.request(path, params); this.optimistic = false; return data; }
       catch (e) {
-        if (e.code !== 'server_3') throw e;
+        // сохранённая сессия не подошла (сайт ответил отказом в любом виде, а не сеть пропала) — входим заново
+        const stale = resumed && e instanceof ApiError && !['cancelled', 'path'].includes(e.code);
+        if (e.code !== 'server_3' && !stale) throw e;
+        this.optimistic = false;
         this.authenticated = false;
         await this.login();
         return this.request(path, params);

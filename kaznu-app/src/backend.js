@@ -42,7 +42,7 @@ const ready = (async () => {
     if (!creds?.login) creds = await SecureStorage.get('lastCreds').catch(() => null);
     if (!creds?.login) await new Promise((r) => setTimeout(r, 300));
   }
-  if (creds?.login) { univer.creds = creds; univer.loggedIn = true; }
+  if (creds?.login) { univer.creds = creds; univer.loggedIn = true; univer.mobile.resume(); }
   univer.lang = settingsLang();
 })();
 
